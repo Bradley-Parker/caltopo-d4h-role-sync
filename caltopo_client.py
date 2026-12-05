@@ -21,7 +21,21 @@ DEFAULT_TIMEOUT_MS = 2 * 60 * 1000
 BASE_URL = "https://caltopo.com"
 
 
+PERMISSION_NAMES: dict[int, str] = {
+    0: "None",
+    10: "Read",
+    11: "Share Location",
+    12: "Create",
+    16: "Update",
+    20: "Write",
+    30: "Manage",
+    40: "Admin",
+}
+
+
 class CalTopoClient:
+    PERMISSION_NAMES = PERMISSION_NAMES
+
     def __init__(
         self,
         credential_id: str | None = None,
@@ -113,9 +127,71 @@ class CalTopoClient:
             return None
 
         body = resp.json()
+        if isinstance(body, dict) and str(body.get("status", "")).lower() == "error":
+            raise CalTopoAPIError(resp.status_code, resp.text)
         if return_full_response:
             return body
         return body.get("result")
+
+    @staticmethod
+    def flatten_geojson_item(item: Any) -> dict[str, Any]:
+        """Flatten a GeoJSON Feature ({id, type: 'Feature', properties}) into a plain dict."""
+        if not isinstance(item, dict):
+            raise CalTopoAPIError(0, f"Expected item dict, got {type(item)}")
+        if item.get("type") == "Feature" and isinstance(item.get("properties"), dict):
+            merged = dict(item["properties"])
+            if "id" in item and item["id"] is not None:
+                merged["id"] = item["id"]
+            return merged
+        return item
+
+    @classmethod
+    def unwrap_collection(
+        cls,
+        response: Any,
+    ) -> tuple[list[dict[str, Any]], str]:
+        """
+        Unwrap a CalTopo list/collection response, returning (items, shape_label).
+
+        Matches CalTopo's web client getList(): supports GeoJSON FeatureCollection,
+        result.list, or a direct result list.
+        """
+        if not isinstance(response, dict):
+            raise CalTopoAPIError(0, f"Expected response dict, got {type(response)}")
+
+        inner = response.get("result", response)
+        if isinstance(inner, dict):
+            if inner.get("type") == "FeatureCollection" and isinstance(
+                inner.get("features"), list
+            ):
+                raw_items = inner["features"]
+                shape = "result.FeatureCollection"
+            elif isinstance(inner.get("list"), list):
+                raw_items = inner["list"]
+                shape = "result.list"
+            else:
+                raise CalTopoAPIError(
+                    0,
+                    f"Unexpected collection payload: {json.dumps(response)[:500]}",
+                )
+        elif isinstance(inner, list):
+            raw_items = inner
+            shape = "result[]"
+        else:
+            raise CalTopoAPIError(
+                0,
+                f"Unexpected collection payload: {json.dumps(response)[:500]}",
+            )
+
+        return [cls.flatten_geojson_item(item) for item in raw_items], shape
+
+    def fetch_collection_with_shape(
+        self,
+        endpoint: str,
+    ) -> tuple[list[dict[str, Any]], str]:
+        """GET a v0/v1 list endpoint and return (flattened_items, container_shape)."""
+        raw = self.request("GET", endpoint, return_full_response=True)
+        return self.unwrap_collection(raw)
 
     # --- Official v1 API ---
 
@@ -137,36 +213,82 @@ class CalTopoClient:
             raise CalTopoAPIError(0, f"Expected map dict, got {type(result)}")
         return result
 
-    # --- Undocumented v0 API ---
+    # --- Undocumented v1 / v0 API ---
+
+    def query_account_names(self, account_ids: list[str]) -> dict[str, Any]:
+        """
+        POST /api/v1/accounts/queryNames
+
+        Undocumented; resolves known 6-char account IDs to name metadata.
+        """
+        result = self.request(
+            "POST",
+            "/api/v1/accounts/queryNames",
+            {"accountIds": list(account_ids)},
+        )
+        if not isinstance(result, dict):
+            raise CalTopoAPIError(0, f"Expected queryNames dict, got {type(result)}")
+        return result
+
+    def get_groups(self) -> list[dict[str, Any]]:
+        """
+        GET /api/v0/group
+
+        Undocumented; lists teams/subteams/workspaces visible to the credential.
+        """
+        items, _ = self.fetch_collection_with_shape("/api/v0/group")
+        return items
+
+    def get_group_member_summaries(self, team_id: str) -> list[dict[str, Any]]:
+        """
+        GET /api/v0/group/{team_id}/memberSummaries
+
+        Undocumented; backs the read-only Your Data -> Team -> Details view
+        available to non-admin team members.
+        """
+        items, _ = self.fetch_collection_with_shape(
+            f"/api/v0/group/{team_id}/memberSummaries"
+        )
+        return items
 
     def get_group_members(self, team_id: str) -> list[dict[str, Any]]:
         """
         GET /api/v0/group/{team_id}/members
 
         Undocumented; returns team member list with id, email, fullName, permission.
+        Requires Admin (40) permission on permanent teams.
         """
-        result = self.request(
-            "GET",
-            f"/api/v0/group/{team_id}/members",
-            return_full_response=True,
+        items, _ = self.fetch_collection_with_shape(f"/api/v0/group/{team_id}/members")
+        return items
+
+    def get_group_subteams(self, team_id: str) -> list[dict[str, Any]]:
+        """GET /api/v0/group/{team_id}/subteams (undocumented)."""
+        items, _ = self.fetch_collection_with_shape(
+            f"/api/v0/group/{team_id}/subteams"
         )
-        if not isinstance(result, dict):
-            raise CalTopoAPIError(0, f"Expected response dict, got {type(result)}")
+        return items
 
-        inner = result.get("result")
-        if isinstance(inner, dict) and "list" in inner:
-            members = inner["list"]
-        elif isinstance(inner, list):
-            members = inner
-        else:
-            raise CalTopoAPIError(
-                0,
-                f"Unexpected members payload: {json.dumps(result)[:500]}",
-            )
+    def get_group_collaborators(self, team_id: str) -> list[dict[str, Any]]:
+        """GET /api/v0/group/{team_id}/collaborators (undocumented)."""
+        items, _ = self.fetch_collection_with_shape(
+            f"/api/v0/group/{team_id}/collaborators"
+        )
+        return items
 
-        if not isinstance(members, list):
-            raise CalTopoAPIError(0, f"Expected member list, got {type(members)}")
-        return members
+    def get_group_linked_collaborators(self, team_id: str) -> list[dict[str, Any]]:
+        """GET /api/v0/group/{team_id}/linkedCollaborators (undocumented)."""
+        items, _ = self.fetch_collection_with_shape(
+            f"/api/v0/group/{team_id}/linkedCollaborators"
+        )
+        return items
+
+    @classmethod
+    def permission_label(cls, permission: Any) -> str:
+        """Format a numeric CalTopo permission code (e.g. '10 (Read)')."""
+        if isinstance(permission, int):
+            name = cls.PERMISSION_NAMES.get(permission)
+            return f"{permission} ({name})" if name else str(permission)
+        return str(permission)
 
     @staticmethod
     def member_email(member: dict[str, Any]) -> str:
