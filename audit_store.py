@@ -125,16 +125,16 @@ def is_audit_exception(
 ) -> bool:
     emails, names, caltopo_ids = load_ignore_rules(exceptions_path)
 
-    email = (member.get("email") or "").strip().lower()
-    if email in emails:
-        return True
-
-    name = normalize_name_loose(member.get("fullName") or member.get("name") or "")
-    if name in names:
-        return True
-
     member_id = (member.get("id") or "").strip().upper()
-    if member_id in caltopo_ids:
+    if member_id and member_id in caltopo_ids:
+        return True
+
+    email = CalTopoClient.member_email(member)
+    if "@" in email and email in emails:
+        return True
+
+    name = normalize_name_loose(CalTopoClient.member_name(member))
+    if name and name in names:
         return True
 
     return False
@@ -172,7 +172,7 @@ def append_ignore_entry(
         ignore.setdefault("caltopo_ids", []).append(caltopo_id)
 
     email = CalTopoClient.member_email(caltopo_member)
-    if email and email not in {str(v).lower() for v in ignore.get("emails", [])}:
+    if "@" in email and email not in {str(v).lower() for v in ignore.get("emails", [])}:
         ignore.setdefault("emails", []).append(email)
 
     if note:

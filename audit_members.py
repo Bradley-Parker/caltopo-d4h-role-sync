@@ -15,18 +15,22 @@ membership source of truth; this script only flags unexplained CalTopo accounts.
 Data flow
 ---------
 1. Fetch D4H roster: operational + non-operational (filtered by --d4h-team).
-2. Fetch CalTopo members via v0 group API.
-3. Walk each CalTopo member and try to find a D4H counterpart.
+2. Check effective CalTopo permission via GET /api/v0/group:
+   - Admin (40+)       -> GET /api/v0/group/{team_id}/members (full emails)
+   - Read..Manage (<40)-> GET /api/v0/group/{team_id}/memberSummaries (email local-parts)
+3. Walk each CalTopo member through one unified matching pipeline.
 
 Matching (CalTopo -> D4H), in order
 -----------------------------------
-1. Stored link   audit_exceptions.json (and legacy member_links.json) map d4h_id -> caltopo_id.
-2. Email         case-insensitive exact match on roster email.
-3. Name          loose match on name variants (D4H "Last, First" vs CalTopo free text).
-4. No match      extra_in_caltopo — primary outcome that needs operator action.
+1. Stored link          audit_exceptions.json (and legacy member_links.json) map d4h_id -> caltopo_id.
+2. Full email           case-insensitive exact match when CalTopo provides user@domain.
+3. Email part + Name    email local-part (before '@') + loose name match (works with Read or Admin).
+4. Name                 loose match on name variants (D4H "Last, First" vs CalTopo free text).
+5. No match             extra_in_caltopo — primary outcome that needs operator action.
 
 Exceptions (audit_exceptions.py + audit_exceptions.json ignore section) skip shared
-accounts that legitimately exist in CalTopo without a D4H roster row.
+accounts (keyed primarily by 6-char CalTopo account id) that legitimately exist in
+CalTopo without a D4H roster row.
 
 Guided mode (--guided)
 ----------------------
@@ -67,7 +71,14 @@ from env_loader import load_env
 from match_utils import name_match_keys
 
 # Rows where a CalTopo member matched D4H; informational only.
-MATCHED_STATUSES = frozenset({"matched_email", "matched_link", "probable_name"})
+MATCHED_STATUSES = frozenset(
+    {
+        "matched_email",
+        "matched_email_local",
+        "matched_link",
+        "probable_name",
+    }
+)
 
 # Rows that fail the audit and yield exit code 1.
 REVIEW_STATUSES = frozenset({"extra_in_caltopo", "ambiguous", "broken_link"})
@@ -164,17 +175,31 @@ def build_d4h_audit_roster(
     return filter_d4h_team(roster, team_filter)
 
 
+def email_local_part(email: str) -> str:
+    """Extract lowercase email username (before '@'), or bare username as-is."""
+    raw = (email or "").strip().lower()
+    if not raw:
+        return ""
+    return raw.partition("@")[0].strip()
+
+
 def index_d4h_roster(
     members: list[dict[str, Any]],
-) -> tuple[dict[str, dict[str, Any]], dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
+) -> tuple[
+    dict[str, dict[str, Any]],
+    dict[str, list[dict[str, Any]]],
+    dict[str, list[dict[str, Any]]],
+    dict[str, list[dict[str, Any]]],
+]:
     """
     Build lookup indexes over the normalized D4H roster.
 
-    Returns (by_id, by_email, by_name_key). Name keys include flipped forms so
-    D4H "Leslie, John" can match CalTopo "John Leslie".
+    Returns (by_id, by_email, by_email_local, by_name_key). Name keys include
+    flipped forms so D4H "Leslie, John" can match CalTopo "John Leslie".
     """
     by_id: dict[str, dict[str, Any]] = {}
     by_email: dict[str, list[dict[str, Any]]] = {}
+    by_email_local: dict[str, list[dict[str, Any]]] = {}
     by_name_key: dict[str, list[dict[str, Any]]] = {}
 
     for member in members:
@@ -185,12 +210,15 @@ def index_d4h_roster(
         email = (member.get("Email") or "").strip().lower()
         if email:
             by_email.setdefault(email, []).append(member)
+            local = email_local_part(email)
+            if local:
+                by_email_local.setdefault(local, []).append(member)
 
         name = member.get("Name") or ""
         for key in name_match_keys(name):
             by_name_key.setdefault(key, []).append(member)
 
-    return by_id, by_email, by_name_key
+    return by_id, by_email, by_email_local, by_name_key
 
 
 def dedupe_d4h_by_id(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -222,17 +250,20 @@ def classify_caltopo_member(
     *,
     d4h_by_id: dict[str, dict[str, Any]],
     d4h_by_email: dict[str, list[dict[str, Any]]],
+    d4h_by_email_local: dict[str, list[dict[str, Any]]] | None = None,
     d4h_by_name_key: dict[str, list[dict[str, Any]]],
     links_by_caltopo_id: dict[str, str],
 ) -> AuditRow:
     """
     Decide how one CalTopo member relates to the D4H roster.
 
-    Called once per CalTopo account (except exceptions handled by caller).
+    Runs the same unified pipeline whether CalTopo supplied full `user@domain`
+    emails (Admin `/members`) or domain-stripped usernames (Read+ `/memberSummaries`).
     """
     caltopo_id = (caltopo.get("id") or "").strip()
     caltopo_name = CalTopoClient.member_name(caltopo)
     caltopo_email = CalTopoClient.member_email(caltopo)
+    caltopo_local = CalTopoClient.member_email_local(caltopo)
 
     # Tier 1: operator-confirmed mapping in audit_exceptions.json / member_links.json.
     if caltopo_id and caltopo_id in links_by_caltopo_id:
@@ -254,8 +285,8 @@ def classify_caltopo_member(
             ),
         )
 
-    # Tier 2: email is the strongest automated signal when addresses align.
-    if caltopo_email:
+    # Tier 2a: exact full-email match when CalTopo provides user@domain.
+    if "@" in caltopo_email:
         email_hits = dedupe_d4h_by_id(d4h_by_email.get(caltopo_email, []))
         if len(email_hits) == 1:
             return AuditRow(
@@ -271,8 +302,48 @@ def classify_caltopo_member(
                 detail="multiple D4H roster members share this email",
             )
 
-    # Tier 3: name-only match (Apple relay, personal Gmail, nickname drift, etc.).
     name_hits = find_d4h_name_candidates(caltopo_name, d4h_by_name_key)
+
+    if d4h_by_email_local is None:
+        d4h_by_email_local = {}
+        for full_addr, rows in d4h_by_email.items():
+            loc = email_local_part(full_addr)
+            if loc:
+                d4h_by_email_local.setdefault(loc, []).extend(rows)
+
+    local_hits = (
+        dedupe_d4h_by_id(d4h_by_email_local.get(caltopo_local, []))
+        if caltopo_local
+        else []
+    )
+
+    # Tier 2b: email local-part + loose name match (handles memberSummaries usernames
+    # as well as same-handle personal vs org email domains under Admin).
+    if local_hits and name_hits:
+        name_hit_ids = {
+            str(m.get("_d4h_id") or m.get("id") or "") for m in name_hits
+        }
+        combined_hits = [
+            m
+            for m in local_hits
+            if str(m.get("_d4h_id") or m.get("id") or "") in name_hit_ids
+        ]
+        if len(combined_hits) == 1:
+            return AuditRow(
+                status="matched_email_local",
+                caltopo=caltopo,
+                d4h=combined_hits[0],
+                detail=f"email username {caltopo_local!r} + name match",
+            )
+        if len(combined_hits) > 1:
+            return AuditRow(
+                status="ambiguous",
+                caltopo=caltopo,
+                d4h_candidates=combined_hits,
+                detail="multiple D4H roster members match this email username and name",
+            )
+
+    # Tier 3: name-only match (Apple relay, personal Gmail, nickname drift, etc.).
     if len(name_hits) == 1:
         return AuditRow(
             status="probable_name",
@@ -286,6 +357,18 @@ def classify_caltopo_member(
             caltopo=caltopo,
             d4h_candidates=name_hits,
             detail="multiple D4H roster name matches",
+        )
+
+    # Tier 4: unmatched (surface any email-username candidate for operator review).
+    if local_hits:
+        return AuditRow(
+            status="extra_in_caltopo",
+            caltopo=caltopo,
+            d4h_candidates=local_hits,
+            detail=(
+                f"email username {caltopo_local!r} matches D4H email prefix, "
+                "but display name did not match"
+            ),
         )
 
     return AuditRow(status="extra_in_caltopo", caltopo=caltopo)
@@ -303,7 +386,9 @@ def audit_caltopo_members(
 
     Iteration is CalTopo-centric: we only emit rows for CalTopo accounts.
     """
-    d4h_by_id, d4h_by_email, d4h_by_name_key = index_d4h_roster(d4h_roster)
+    d4h_by_id, d4h_by_email, d4h_by_email_local, d4h_by_name_key = index_d4h_roster(
+        d4h_roster
+    )
     links_by_caltopo_id = reverse_member_links(links)
     rows: list[AuditRow] = []
 
@@ -317,6 +402,7 @@ def audit_caltopo_members(
                 caltopo,
                 d4h_by_id=d4h_by_id,
                 d4h_by_email=d4h_by_email,
+                d4h_by_email_local=d4h_by_email_local,
                 d4h_by_name_key=d4h_by_name_key,
                 links_by_caltopo_id=links_by_caltopo_id,
             )
@@ -335,10 +421,11 @@ def format_d4h_member(member: dict[str, Any]) -> str:
 
 
 def format_caltopo_member(member: dict[str, Any]) -> str:
+    perm = CalTopoClient.permission_label(member.get("permission"))
     return (
         f"CalTopo {member.get('id')}: "
         f"{member.get('fullName')} <{member.get('email')}> "
-        f"permission={member.get('permission')}"
+        f"permission={perm}"
     )
 
 
@@ -377,6 +464,9 @@ def print_audit_report(
     caltopo_size: int,
     links_count: int,
     buckets: dict[str, list[AuditRow]],
+    caltopo_team_title: str | None = None,
+    caltopo_source: str | None = None,
+    caltopo_viewer_permission: int | None = None,
     exceptions_path: Path | None = None,
     exceptions_loaded: bool = True,
 ) -> None:
@@ -385,7 +475,19 @@ def print_audit_report(
         f"D4H team filter: {d4h_team!r} -> {d4h_roster_size} members "
         "(OPERATIONAL or NON_OPERATIONAL)"
     )
-    print(f"CalTopo team: {caltopo_team_id} -> {caltopo_size} members")
+    title_part = f" ({caltopo_team_title!r})" if caltopo_team_title else ""
+    meta_parts: list[str] = []
+    if caltopo_viewer_permission is not None:
+        meta_parts.append(
+            f"access: {CalTopoClient.permission_label(caltopo_viewer_permission)}"
+        )
+    if caltopo_source:
+        meta_parts.append(f"source: {caltopo_source}")
+    meta_suffix = f" [{', '.join(meta_parts)}]" if meta_parts else ""
+    print(
+        f"CalTopo team: {caltopo_team_id}{title_part} -> "
+        f"{caltopo_size} members{meta_suffix}"
+    )
     if exceptions_path is not None:
         if exceptions_loaded:
             print(f"Exceptions file: {exceptions_path} (loaded)")
@@ -400,6 +502,10 @@ def print_audit_report(
     print_section("Ambiguous match", buckets.get("ambiguous", []))
     print_section("Broken stored link", buckets.get("broken_link", []))
     print_section("Matched by email", buckets.get("matched_email", []))
+    print_section(
+        "Matched by email username + name",
+        buckets.get("matched_email_local", []),
+    )
     print_section("Matched by stored link", buckets.get("matched_link", []))
     print_section(
         "Probable name match (confirm in audit_exceptions.json)",
@@ -734,11 +840,12 @@ def main() -> int:
 
     try:
         d4h_roster = build_d4h_audit_roster(d4h, args.d4h_team)
-        ct_members = caltopo.get_group_members(args.team_id)
+        ct_roster = caltopo.get_team_roster(args.team_id)
     except (D4HAPIError, CalTopoAPIError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
+    ct_members = ct_roster.members
     rows = audit_caltopo_members(
         d4h_roster,
         ct_members,
@@ -753,6 +860,9 @@ def main() -> int:
         caltopo_size=len(ct_members),
         links_count=len(links),
         buckets=buckets,
+        caltopo_team_title=ct_roster.team_title,
+        caltopo_source=ct_roster.source,
+        caltopo_viewer_permission=ct_roster.viewer_permission,
         exceptions_path=exceptions_path,
         exceptions_loaded=exceptions_loaded,
     )
@@ -781,6 +891,9 @@ def main() -> int:
                 caltopo_size=len(ct_members),
                 links_count=len(links),
                 buckets=buckets,
+                caltopo_team_title=ct_roster.team_title,
+                caltopo_source=ct_roster.source,
+                caltopo_viewer_permission=ct_roster.viewer_permission,
                 exceptions_path=exceptions_path,
                 exceptions_loaded=True,
             )

@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import hmac
 import json
+from dataclasses import dataclass
 import os
 import time
 from typing import Any
@@ -20,6 +21,8 @@ import requests
 DEFAULT_TIMEOUT_MS = 2 * 60 * 1000
 BASE_URL = "https://caltopo.com"
 
+READ_PERMISSION = 10
+ADMIN_PERMISSION = 40
 
 PERMISSION_NAMES: dict[int, str] = {
     0: "None",
@@ -33,7 +36,19 @@ PERMISSION_NAMES: dict[int, str] = {
 }
 
 
+@dataclass(frozen=True)
+class TeamRosterResult:
+    """Members fetched for a CalTopo team plus how they were retrieved."""
+
+    members: list[dict[str, Any]]
+    source: str  # "members" (admin, full emails) or "memberSummaries" (read+, local-part emails)
+    viewer_permission: int | None = None
+    team_title: str | None = None
+
+
 class CalTopoClient:
+    READ_PERMISSION = READ_PERMISSION
+    ADMIN_PERMISSION = ADMIN_PERMISSION
     PERMISSION_NAMES = PERMISSION_NAMES
 
     def __init__(
@@ -135,13 +150,23 @@ class CalTopoClient:
 
     @staticmethod
     def flatten_geojson_item(item: Any) -> dict[str, Any]:
-        """Flatten a GeoJSON Feature ({id, type: 'Feature', properties}) into a plain dict."""
+        """
+        Flatten a GeoJSON-style item ({id, properties, ...}) into a plain dict.
+
+        Matches CalTopo's web client isGeoJson() (`"properties" in item`), which
+        handles both full GeoJSON Features and `/api/v0/group` items that omit
+        `"type": "Feature"`.
+        """
         if not isinstance(item, dict):
             raise CalTopoAPIError(0, f"Expected item dict, got {type(item)}")
-        if item.get("type") == "Feature" and isinstance(item.get("properties"), dict):
-            merged = dict(item["properties"])
-            if "id" in item and item["id"] is not None:
-                merged["id"] = item["id"]
+        props = item.get("properties")
+        if isinstance(props, dict):
+            merged = dict(props)
+            for key, value in item.items():
+                if key in ("properties", "type", "geometry"):
+                    continue
+                if value is not None or key not in merged:
+                    merged[key] = value
             return merged
         return item
 
@@ -234,17 +259,35 @@ class CalTopoClient:
         """
         GET /api/v0/group
 
-        Undocumented; lists teams/subteams/workspaces visible to the credential.
+        Undocumented; lists teams/subteams/workspaces visible to the credential,
+        including the credential's numeric `permission` on each group.
         """
         items, _ = self.fetch_collection_with_shape("/api/v0/group")
         return items
+
+    def get_team_info(self, team_id: str) -> dict[str, Any] | None:
+        """Return the visible `/api/v0/group` entry for `team_id`, or None if absent."""
+        needle = team_id.strip().upper()
+        for group in self.get_groups():
+            if str(group.get("id", "")).strip().upper() == needle:
+                return group
+        return None
+
+    def get_team_permission(self, team_id: str) -> int | None:
+        """Return our numeric CalTopo permission on `team_id` via `GET /api/v0/group`."""
+        group = self.get_team_info(team_id)
+        if not group:
+            return None
+        perm = group.get("permission")
+        return perm if isinstance(perm, int) else None
 
     def get_group_member_summaries(self, team_id: str) -> list[dict[str, Any]]:
         """
         GET /api/v0/group/{team_id}/memberSummaries
 
         Undocumented; backs the read-only Your Data -> Team -> Details view
-        available to non-admin team members.
+        available to any team member (Read / 10+). Returns `email` as local-part
+        only (without `@domain`).
         """
         items, _ = self.fetch_collection_with_shape(
             f"/api/v0/group/{team_id}/memberSummaries"
@@ -255,11 +298,57 @@ class CalTopoClient:
         """
         GET /api/v0/group/{team_id}/members
 
-        Undocumented; returns team member list with id, email, fullName, permission.
-        Requires Admin (40) permission on permanent teams.
+        Undocumented; returns team member list with id, full email, fullName,
+        permission. Requires Admin (40) permission on permanent teams.
         """
         items, _ = self.fetch_collection_with_shape(f"/api/v0/group/{team_id}/members")
         return items
+
+    def get_team_roster(
+        self,
+        team_id: str,
+        *,
+        direct_only: bool = True,
+    ) -> TeamRosterResult:
+        """
+        Fetch team members using the highest-detail endpoint allowed for our
+        current permission level, without triggering 401/403 errors first.
+
+        1. Checks `GET /api/v0/group` for our effective permission on `team_id`.
+        2. Uses `/members` (full emails) only when `permission >= 40` (Admin).
+        3. Uses `/memberSummaries` (username-only emails) for Read/Update/Write/Manage.
+        """
+        group = self.get_team_info(team_id)
+        perm = group.get("permission") if isinstance(group, dict) else None
+        viewer_perm = perm if isinstance(perm, int) else None
+        team_title = (
+            str(group["title"]).strip()
+            if isinstance(group, dict) and group.get("title")
+            else None
+        )
+
+        if viewer_perm is not None and viewer_perm >= self.ADMIN_PERMISSION:
+            try:
+                members = self.get_group_members(team_id)
+                return TeamRosterResult(
+                    members=members,
+                    source="members",
+                    viewer_permission=viewer_perm,
+                    team_title=team_title,
+                )
+            except CalTopoAPIError as exc:
+                if exc.status_code not in (401, 403):
+                    raise
+
+        summaries = self.get_group_member_summaries(team_id)
+        if direct_only:
+            summaries = [m for m in summaries if m.get("direct", True) is not False]
+        return TeamRosterResult(
+            members=summaries,
+            source="memberSummaries",
+            viewer_permission=viewer_perm,
+            team_title=team_title,
+        )
 
     def get_group_subteams(self, team_id: str) -> list[dict[str, Any]]:
         """GET /api/v0/group/{team_id}/subteams (undocumented)."""
@@ -293,6 +382,14 @@ class CalTopoClient:
     @staticmethod
     def member_email(member: dict[str, Any]) -> str:
         return (member.get("email") or "").strip().lower()
+
+    @classmethod
+    def member_email_local(cls, member: dict[str, Any]) -> str:
+        """Return the email local-part (before '@'), lowercased."""
+        email = cls.member_email(member)
+        if not email:
+            return ""
+        return email.partition("@")[0].strip()
 
     @staticmethod
     def member_name(member: dict[str, Any]) -> str:
