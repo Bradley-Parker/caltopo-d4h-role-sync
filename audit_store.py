@@ -166,6 +166,40 @@ def append_tracked_link(
     save_exceptions_document(doc, exceptions_path)
 
 
+def find_unenforceable_email_ignores(
+    members: list[dict[str, Any]],
+    *,
+    exceptions_path: Path = DEFAULT_EXCEPTIONS_PATH,
+) -> list[tuple[str, dict[str, Any]]]:
+    """
+    Find CalTopo members whose email-only ignore rule cannot fire.
+
+    Read-level credentials get domain-less emails (``ops``) from
+    ``/memberSummaries``, so an ``ignore.emails`` entry like ``ops@example.org``
+    never matches them. Returns ``(ignore_email, member)`` pairs where the
+    member's username equals the ignore entry's local-part, the member has no
+    ``@`` in its email, and the member's id is not already in ``caltopo_ids``.
+    The fix for each pair is to add the member's 6-char id to ``caltopo_ids``.
+    """
+    emails, _names, caltopo_ids = load_ignore_rules(exceptions_path)
+    by_local: dict[str, list[str]] = {}
+    for email in emails:
+        if "@" in email:
+            by_local.setdefault(email.partition("@")[0], []).append(email)
+
+    pairs: list[tuple[str, dict[str, Any]]] = []
+    for member in members:
+        email = CalTopoClient.member_email(member)
+        if not email or "@" in email:
+            continue
+        member_id = (member.get("id") or "").strip().upper()
+        if member_id and member_id in caltopo_ids:
+            continue
+        for ignore_email in by_local.get(email, []):
+            pairs.append((ignore_email, member))
+    return pairs
+
+
 def append_ignore_entry(
     caltopo_member: dict[str, Any],
     *,

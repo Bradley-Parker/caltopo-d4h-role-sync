@@ -62,6 +62,7 @@ from audit_store import (
     DEFAULT_EXCEPTIONS_PATH,
     append_ignore_entry,
     append_tracked_link,
+    find_unenforceable_email_ignores,
     is_audit_exception,
     load_member_links,
 )
@@ -789,6 +790,34 @@ def collect_guided_rows(buckets: dict[str, list[AuditRow]]) -> list[AuditRow]:
     return rows
 
 
+def print_unenforceable_email_ignores(
+    members: list[dict[str, Any]],
+    *,
+    exceptions_path: Path,
+) -> int:
+    """
+    Warn about email-only ignore rules that a Read credential cannot enforce.
+
+    Returns the number of affected members. Informational only; does not
+    change the exit code (the affected members already show as unmatched).
+    """
+    pairs = find_unenforceable_email_ignores(members, exceptions_path=exceptions_path)
+    if not pairs:
+        return 0
+    print(
+        "\nWarning: email-only ignore entries cannot match domain-less emails "
+        "from /memberSummaries (Read credential).\n"
+        "Add the CalTopo id to ignore.caltopo_ids in "
+        f"{exceptions_path} for:"
+    )
+    for ignore_email, member in pairs:
+        print(
+            f"  - ignore.emails {ignore_email!r} -> add caltopo_ids "
+            f"{str(member.get('id'))!r} ({CalTopoClient.member_name(member)})"
+        )
+    return len(pairs)
+
+
 def main() -> int:
     load_env()
 
@@ -904,6 +933,7 @@ def main() -> int:
         exceptions_path=exceptions_path,
         exceptions_loaded=exceptions_loaded,
     )
+    print_unenforceable_email_ignores(ct_members, exceptions_path=exceptions_path)
 
     if args.guided:
         guided_rows = collect_guided_rows(buckets)

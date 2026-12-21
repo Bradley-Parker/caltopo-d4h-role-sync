@@ -102,3 +102,26 @@ Both endpoints feed the same unified matching pipeline:
 | `match_utils.py` | Re-export of shared `name_utils` |
 | `env_loader.py` | `.env` loader |
 | `../sar_d4h_client/` | Shared D4H client + probe |
+
+## Read-only credentials and email-only ignore rules
+
+A `Read` service account only sees domain-less emails (`ops`, not `ops@example.org`), so an
+`ignore.emails` entry can never match it. The audit prints a warning naming each affected member and
+the `caltopo_id` to add under `ignore.caltopo_ids` (the stable 6-character id works with every
+credential level). The warning is informational and does not change the exit code.
+
+## Tests
+
+```bash
+pip install -r requirements.txt -r requirements-dev.txt
+pytest
+```
+
+No network or credentials needed. `tests/conftest.py` supplies small stand-ins for `name_utils` /
+`d4h_client` when `sar_d4h_client` isn't installed.
+
+| File | Covers |
+|------|--------|
+| `tests/test_matching.py` | Every matching tier (happy + negative), ambiguity, and documented edge cases: same username on a different domain auto-matches when the name agrees; a username hint for a *different* D4H member is dropped when the name matches someone else |
+| `tests/test_exceptions.py` | Ignore rules by id / full email / name, domain-less usernames never match or persist as emails, and the email-only-ignore warning |
+| `tests/test_client.py` | Permission detection (`Read` vs `Admin`), 401/403 fallback, response-shape parsing |
