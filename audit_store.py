@@ -123,18 +123,27 @@ def is_audit_exception(
     *,
     exceptions_path: Path = DEFAULT_EXCEPTIONS_PATH,
 ) -> bool:
+    """
+    Return True if this CalTopo account matches an ignore rule.
+
+    Check immutable `caltopo_id` first, then full `user@domain` email (only when
+    '@' is present so domain-less usernames from `/memberSummaries` cannot
+    accidentally collide with a full-email ignore entry), then loose display name.
+    """
     emails, names, caltopo_ids = load_ignore_rules(exceptions_path)
 
-    email = (member.get("email") or "").strip().lower()
-    if email in emails:
-        return True
-
-    name = normalize_name_loose(member.get("fullName") or member.get("name") or "")
-    if name in names:
-        return True
-
+    # Immutable 6-character CalTopo account ID works identically across Admin and Read+.
     member_id = (member.get("id") or "").strip().upper()
-    if member_id in caltopo_ids:
+    if member_id and member_id in caltopo_ids:
+        return True
+
+    # Only match email ignore rules when CalTopo provided a full address with domain.
+    email = CalTopoClient.member_email(member)
+    if "@" in email and email in emails:
+        return True
+
+    name = normalize_name_loose(CalTopoClient.member_name(member))
+    if name and name in names:
         return True
 
     return False
@@ -157,6 +166,40 @@ def append_tracked_link(
     save_exceptions_document(doc, exceptions_path)
 
 
+def find_unenforceable_email_ignores(
+    members: list[dict[str, Any]],
+    *,
+    exceptions_path: Path = DEFAULT_EXCEPTIONS_PATH,
+) -> list[tuple[str, dict[str, Any]]]:
+    """
+    Find CalTopo members whose email-only ignore rule cannot fire.
+
+    Read-level credentials get domain-less emails (``ops``) from
+    ``/memberSummaries``, so an ``ignore.emails`` entry like ``ops@example.org``
+    never matches them. Returns ``(ignore_email, member)`` pairs where the
+    member's username equals the ignore entry's local-part, the member has no
+    ``@`` in its email, and the member's id is not already in ``caltopo_ids``.
+    The fix for each pair is to add the member's 6-char id to ``caltopo_ids``.
+    """
+    emails, _names, caltopo_ids = load_ignore_rules(exceptions_path)
+    by_local: dict[str, list[str]] = {}
+    for email in emails:
+        if "@" in email:
+            by_local.setdefault(email.partition("@")[0], []).append(email)
+
+    pairs: list[tuple[str, dict[str, Any]]] = []
+    for member in members:
+        email = CalTopoClient.member_email(member)
+        if not email or "@" in email:
+            continue
+        member_id = (member.get("id") or "").strip().upper()
+        if member_id and member_id in caltopo_ids:
+            continue
+        for ignore_email in by_local.get(email, []):
+            pairs.append((ignore_email, member))
+    return pairs
+
+
 def append_ignore_entry(
     caltopo_member: dict[str, Any],
     *,
@@ -167,12 +210,15 @@ def append_ignore_entry(
     doc = load_exceptions_document(exceptions_path)
     ignore = doc.setdefault("ignore", default_exceptions_document()["ignore"])
 
+    # Always record caltopo_id as the primary key (available in both Admin and Read+).
     caltopo_id = (caltopo_member.get("id") or "").strip().upper()
     if caltopo_id and caltopo_id not in {v.upper() for v in ignore.get("caltopo_ids", [])}:
         ignore.setdefault("caltopo_ids", []).append(caltopo_id)
 
+    # Only record full emails with '@' so domain-less usernames from `/memberSummaries`
+    # are not persisted into `ignore.emails`.
     email = CalTopoClient.member_email(caltopo_member)
-    if email and email not in {str(v).lower() for v in ignore.get("emails", [])}:
+    if "@" in email and email not in {str(v).lower() for v in ignore.get("emails", [])}:
         ignore.setdefault("emails", []).append(email)
 
     if note:

@@ -56,7 +56,7 @@ python audit_members.py
 |----------|---------|
 | `D4H_PAT` | D4H API token |
 | `D4H_CONTEXT` / `D4H_CONTEXT_ID` | Optional fixed API context |
-| `CALTOPO_CREDENTIAL_ID` / `CALTOPO_CREDENTIAL_SECRET` | Team service account |
+| `CALTOPO_CREDENTIAL_ID` / `CALTOPO_CREDENTIAL_SECRET` | Team service account (`Read` permission is sufficient; `Admin` also supported for full email matching) |
 | `CALTOPO_TEAM_ID` | CalTopo team id (e.g. `AZ001`) |
 | `D4H_TEAM` | D4H team title substring filter |
 
@@ -77,12 +77,19 @@ python caltopo_probe.py
 
 Exit codes: `0` clean, `1` rows need review, `2` config/API failure.
 
-## Matching order (CalTopo → D4H)
+## CalTopo permission auto-detection & Matching order (CalTopo → D4H)
+
+On startup, `CalTopoClient.get_team_roster` checks `GET /api/v0/group` for the service account's effective permission on `CALTOPO_TEAM_ID`:
+- **`Admin` (`40`)**: fetches `GET /api/v0/group/{team_id}/members` (includes full `user@domain` emails).
+- **`Read` (`10`) through `Manage` (`30`)**: fetches `GET /api/v0/group/{team_id}/memberSummaries` directly without triggering `403` errors (includes email local-parts before `@`).
+
+Both endpoints feed the same unified matching pipeline:
 
 1. Stored link (`audit_exceptions.json` / legacy `member_links.json`)
-2. Email
-3. Loose name keys
-4. Else `extra_in_caltopo` (operator action)
+2. Full email (`user@domain`, when available)
+3. Email username (local-part before `@`) + loose name match
+4. Loose name keys (`probable_name`)
+5. Else `extra_in_caltopo` (operator action)
 
 ## File index
 
@@ -95,3 +102,26 @@ Exit codes: `0` clean, `1` rows need review, `2` config/API failure.
 | `match_utils.py` | Re-export of shared `name_utils` |
 | `env_loader.py` | `.env` loader |
 | `../sar_d4h_client/` | Shared D4H client + probe |
+
+## Read-only credentials and email-only ignore rules
+
+A `Read` service account only sees domain-less emails (`ops`, not `ops@example.org`), so an
+`ignore.emails` entry can never match it. The audit prints a warning naming each affected member and
+the `caltopo_id` to add under `ignore.caltopo_ids` (the stable 6-character id works with every
+credential level). The warning is informational and does not change the exit code.
+
+## Tests
+
+```bash
+pip install -r requirements.txt -r requirements-dev.txt
+pytest
+```
+
+No network or credentials needed. `tests/conftest.py` supplies small stand-ins for `name_utils` /
+`d4h_client` when `sar_d4h_client` isn't installed.
+
+| File | Covers |
+|------|--------|
+| `tests/test_matching.py` | Every matching tier (happy + negative), ambiguity, and documented edge cases: same username on a different domain auto-matches when the name agrees; a username hint for a *different* D4H member is dropped when the name matches someone else |
+| `tests/test_exceptions.py` | Ignore rules by id / full email / name, domain-less usernames never match or persist as emails, and the email-only-ignore warning |
+| `tests/test_client.py` | Permission detection (`Read` vs `Admin`), 401/403 fallback, response-shape parsing |
