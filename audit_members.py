@@ -176,7 +176,13 @@ def build_d4h_audit_roster(
 
 
 def email_local_part(email: str) -> str:
-    """Extract lowercase email username (before '@'), or bare username as-is."""
+    """
+    Extract the lowercase email username (local-part before '@').
+
+    Admin `/members` returns full addresses (e.g. `jane.doe@example.org`), while
+    Read+ `/memberSummaries` strips the domain and returns only `jane.doe`.
+    Normalizing both down to the local-part lets both endpoints share one pipeline.
+    """
     raw = (email or "").strip().lower()
     if not raw:
         return ""
@@ -194,8 +200,12 @@ def index_d4h_roster(
     """
     Build lookup indexes over the normalized D4H roster.
 
-    Returns (by_id, by_email, by_email_local, by_name_key). Name keys include
-    flipped forms so D4H "Leslie, John" can match CalTopo "John Leslie".
+    Returns `(by_id, by_email, by_email_local, by_name_key)`:
+    - `by_id`: direct lookup for Tier 1 operator-confirmed links (`d4h_id -> caltopo_id`).
+    - `by_email`: full `user@domain` lookup for Tier 2a exact email matching.
+    - `by_email_local`: username-only (before `@`) lookup for Tier 2b and Tier 4 hints.
+    - `by_name_key`: loose normalized name variants (including flipped forms so
+      D4H `"Doe, Jane"` matches CalTopo `"Jane Doe"`) for Tier 2b and Tier 3.
     """
     by_id: dict[str, dict[str, Any]] = {}
     by_email: dict[str, list[dict[str, Any]]] = {}
@@ -210,6 +220,8 @@ def index_d4h_roster(
         email = (member.get("Email") or "").strip().lower()
         if email:
             by_email.setdefault(email, []).append(member)
+            # Also index the prefix before '@' so domain-less CalTopo usernames
+            # (or mismatched email domains) can still be correlated in Tier 2b/4.
             local = email_local_part(email)
             if local:
                 by_email_local.setdefault(local, []).append(member)
@@ -257,15 +269,26 @@ def classify_caltopo_member(
     """
     Decide how one CalTopo member relates to the D4H roster.
 
-    Runs the same unified pipeline whether CalTopo supplied full `user@domain`
-    emails (Admin `/members`) or domain-stripped usernames (Read+ `/memberSummaries`).
+    Runs the exact same tiered pipeline whether CalTopo supplied full `user@domain`
+    emails (Admin `/members`) or domain-stripped usernames (Read+ `/memberSummaries`):
+      1. Stored link           -> `matched_link` or `broken_link`
+      2a. Exact full email     -> `matched_email` (only when '@' is present)
+      2b. Email local + name   -> `matched_email_local` (two-factor signal)
+      3. Loose name only       -> `probable_name` (human confirmation suggested)
+      4. No safe match         -> `extra_in_caltopo` (with prefix candidates, if any)
+
+    At any automated tier, multiple distinct D4H matches are reported as `ambiguous`
+    rather than guessing.
     """
     caltopo_id = (caltopo.get("id") or "").strip()
     caltopo_name = CalTopoClient.member_name(caltopo)
     caltopo_email = CalTopoClient.member_email(caltopo)
     caltopo_local = CalTopoClient.member_email_local(caltopo)
 
-    # Tier 1: operator-confirmed mapping in audit_exceptions.json / member_links.json.
+    # Tier 1: Explicit operator-confirmed link (`audit_exceptions.json` / legacy
+    # `member_links.json`). Always takes precedence over heuristic matching.
+    # If the linked D4H member is no longer on the filtered roster (e.g. retired),
+    # surface `broken_link` loudly instead of silently falling through to Tiers 2-4.
     if caltopo_id and caltopo_id in links_by_caltopo_id:
         d4h_id = links_by_caltopo_id[caltopo_id]
         d4h = d4h_by_id.get(d4h_id)
@@ -285,7 +308,9 @@ def classify_caltopo_member(
             ),
         )
 
-    # Tier 2a: exact full-email match when CalTopo provides user@domain.
+    # Tier 2a: Exact full-email match (`user@domain`).
+    # Strongest automated signal when available (Admin `/members`). Automatically
+    # skipped when `/memberSummaries` omits the domain part.
     if "@" in caltopo_email:
         email_hits = dedupe_d4h_by_id(d4h_by_email.get(caltopo_email, []))
         if len(email_hits) == 1:
@@ -302,8 +327,10 @@ def classify_caltopo_member(
                 detail="multiple D4H roster members share this email",
             )
 
+    # Pre-compute name and email local-part candidates once for reuse across Tiers 2b-4.
     name_hits = find_d4h_name_candidates(caltopo_name, d4h_by_name_key)
 
+    # Build the local-part index lazily if a caller passed only `d4h_by_email`.
     if d4h_by_email_local is None:
         d4h_by_email_local = {}
         for full_addr, rows in d4h_by_email.items():
@@ -317,12 +344,18 @@ def classify_caltopo_member(
         else []
     )
 
-    # Tier 2b: email local-part + loose name match (handles memberSummaries usernames
-    # as well as same-handle personal vs org email domains under Admin).
+    # Tier 2b: Email local-part + loose name match (two-factor confirmation).
+    # We do NOT auto-match on a bare username alone because generic prefixes can
+    # collide across domains. Requiring both the local-part (e.g. `jane.doe`) and
+    # a loose display-name match (`"Jane Doe"` <-> `"Doe, Jane"`) safely handles:
+    #   - domain-stripped rows from Read+ `/memberSummaries`, and
+    #   - same-handle personal vs. org addresses (e.g. `jane.doe@gmail.com` vs
+    #     `jane.doe@example.org`) under Admin `/members`.
     if local_hits and name_hits:
         name_hit_ids = {
             str(m.get("_d4h_id") or m.get("id") or "") for m in name_hits
         }
+        # Intersect local-part hits with name hits by D4H member id.
         combined_hits = [
             m
             for m in local_hits
@@ -343,7 +376,9 @@ def classify_caltopo_member(
                 detail="multiple D4H roster members match this email username and name",
             )
 
-    # Tier 3: name-only match (Apple relay, personal Gmail, nickname drift, etc.).
+    # Tier 3: Name-only fallback (e.g. private-relay or mismatched personal email,
+    # where the display name still lines up with D4H). Treated as `probable_name`
+    # so an operator can confirm and persist a permanent Tier 1 link via `--guided`.
     if len(name_hits) == 1:
         return AuditRow(
             status="probable_name",
@@ -359,7 +394,10 @@ def classify_caltopo_member(
             detail="multiple D4H roster name matches",
         )
 
-    # Tier 4: unmatched (surface any email-username candidate for operator review).
+    # Tier 4: Unmatched (`extra_in_caltopo`).
+    # If the email username matched a D4H prefix without a matching display name
+    # (for example a nickname paired with a recognizable handle), keep it flagged
+    # for safety rather than auto-accepting, and attach the candidate(s) as hints.
     if local_hits:
         return AuditRow(
             status="extra_in_caltopo",
