@@ -55,11 +55,35 @@ if not _have("d4h_client"):
     stub = types.ModuleType("d4h_client")
 
     class D4HAPIError(Exception):
-        pass
+        def __init__(self, status_code: int = 0, body: str = ""):
+            self.status_code = status_code
+            self.body = body
+            super().__init__(f"D4H API {status_code}: {body[:500]}")
 
     class D4HClient:
         OPERATIONAL_STATUS = "OPERATIONAL"
         NON_OPERATIONAL_STATUS = "NON_OPERATIONAL"
+
+        @staticmethod
+        def has_permission(permissions: dict, resource: str, action: str) -> bool:
+            if not isinstance(permissions, dict):
+                return False
+            block = permissions.get(resource)
+            return bool(block.get(action)) if isinstance(block, dict) else False
+
+        @staticmethod
+        def extract_custom_field_value(resource: dict, custom_field_id: int | str):
+            target = str(custom_field_id)
+            items = resource.get("customFieldValues")
+            if not isinstance(items, list):
+                return None
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                cf = item.get("customField")
+                if isinstance(cf, dict) and cf.get("id") is not None and str(cf.get("id")) == target:
+                    return item.get("value")
+            return None
 
     stub.D4HAPIError = D4HAPIError
     stub.D4HClient = D4HClient
