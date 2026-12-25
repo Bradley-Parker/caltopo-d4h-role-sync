@@ -59,11 +59,15 @@ python audit_members.py
 | `CALTOPO_CREDENTIAL_ID` / `CALTOPO_CREDENTIAL_SECRET` | Team service account (`Read` permission is sufficient; `Admin` also supported for full email matching) |
 | `CALTOPO_TEAM_ID` | CalTopo team id (e.g. `AZ001`) |
 | `D4H_TEAM` | D4H team title substring filter |
+| `D4H_CALTOPO_FIELD` | Optional D4H `Member` custom field title or numeric ID storing CalTopo IDs (opt-in; JSON-only when unset) |
 
 ## Run
 
 ```powershell
 python audit_members.py --exceptions ..\sar_service_coordinator\config\caltopo\audit_exceptions.json
+python audit_members.py --d4h-field "CalTopo ID" --exceptions ..\sar_service_coordinator\config\caltopo\audit_exceptions.json
+python audit_members.py --d4h-field "CalTopo ID" --sync-links --dry-run --exceptions ..\sar_service_coordinator\config\caltopo\audit_exceptions.json
+python audit_members.py --d4h-field "CalTopo ID" --sync-links --exceptions ..\sar_service_coordinator\config\caltopo\audit_exceptions.json
 python audit_members.py --guided --exceptions ..\sar_service_coordinator\config\caltopo\audit_exceptions.json
 python caltopo_probe.py
 ```
@@ -72,10 +76,22 @@ python caltopo_probe.py
 |------|---------|
 | `--team-id` | CalTopo team (default: `CALTOPO_TEAM_ID`) |
 | `--d4h-team` | D4H team title filter (default: `D4H_TEAM`) |
+| `--d4h-field` | Opt-in D4H `Member` custom field title or numeric ID (default: `D4H_CALTOPO_FIELD`). Numeric ID deconflicts duplicate titles. |
+| `--sync-links` | Backfill missing D4H field values for `matched_email`, `matched_email_local`, and JSON-sourced `matched_link` (never `probable_name`), and prune migrated links from `audit_exceptions.json` while keeping `ignore` rules. Requires `--d4h-field`. |
+| `--dry-run` | Preview `--sync-links` writes and JSON prunes without mutating D4H or files (safe with read-only D4H keys). |
 | `--exceptions` | Existing links + ignore JSON (`CALTOPO_EXCEPTIONS_PATH` or `./audit_exceptions.json`) |
-| `--guided` | Interactive resolve into that file (must already exist; never auto-created) |
+| `--guided` | Interactive resolve into `--d4h-field` when configured, or `--exceptions` otherwise (must already exist for JSON links or `[i] ignore` entries) |
 
 Exit codes: `0` clean, `1` rows need review, `2` config/API failure.
+
+## D4H custom-field member linking (`--d4h-field` / `D4H_CALTOPO_FIELD`)
+
+When configured, the audit reads each member's immutable uppercase CalTopo ID from a `TEXT` or `TEXT_AREA` D4H `Member` custom field:
+- **Resolution**: all-digits looks up by numeric ID; otherwise matches case-insensitively on exact stripped title among unarchived `Member` fields. In an `organisation` context, name lookup is scoped to organisation-owned fields and the filtered `--d4h-team` (ignoring unrelated sibling teams). Fails fast with matching IDs and owners if ambiguous.
+- **Permissions**: checks `GET /v3/{context}/{contextId}/whoami` upfront against `Member.READ`/`Member.UPDATE` (plus `READ_SECURE`/`UPDATE_SECURE` for `RESTRICTED` fields):
+  - Read-only D4H keys work normally in default audit mode and `--sync-links --dry-run`.
+  - Both `--sync-links` (without `--dry-run`) and link-saving (`[a]`/`[y]`) in `--guided` refuse to write and **never fall back to JSON** if write permission is missing or `PATCH` returns `HTTP 403`.
+- **Precedence & conflicts**: D4H custom field is the primary link store; `audit_exceptions.json` remains for `ignore` rules and legacy/fallback links, with **D4H winning on conflict**. If two D4H members claim the same CalTopo ID, the row is flagged `ambiguous`. Existing non-empty field values are never silently overwritten (skipped with a warning in `--sync-links`; confirmation required in `--guided`).
 
 ## CalTopo permission auto-detection & Matching order (CalTopo → D4H)
 
@@ -85,7 +101,7 @@ On startup, `CalTopoClient.get_team_roster` checks `GET /api/v0/group` for the s
 
 Both endpoints feed the same unified matching pipeline:
 
-1. Stored link (`audit_exceptions.json` / legacy `member_links.json`)
+1. Stored link (D4H custom field when configured, falling back to `audit_exceptions.json` / legacy `member_links.json`)
 2. Full email (`user@domain`, when available)
 3. Email username (local-part before `@`) + loose name match
 4. Loose name keys (`probable_name`)
@@ -96,9 +112,10 @@ Both endpoints feed the same unified matching pipeline:
 | File | Role |
 |------|------|
 | `audit_members.py` | Main audit CLI |
+| `d4h_link_field.py` | D4H custom field resolution, permission detection, extraction, and link merging |
 | `caltopo_client.py` | CalTopo signed API client (local; not yet shared) |
 | `caltopo_probe.py` | Auth / shape probe |
-| `audit_store.py` / `audit_exceptions.py` | Exceptions + links persistence |
+| `audit_store.py` / `audit_exceptions.py` | Exceptions + links persistence (including migrated link pruning) |
 | `match_utils.py` | Re-export of shared `name_utils` |
 | `env_loader.py` | `.env` loader |
 | `../sar_d4h_client/` | Shared D4H client + probe |
@@ -125,3 +142,4 @@ No network or credentials needed. `tests/conftest.py` supplies small stand-ins f
 | `tests/test_matching.py` | Every matching tier (happy + negative), ambiguity, and documented edge cases: same username on a different domain auto-matches when the name agrees; a username hint for a *different* D4H member is dropped when the name matches someone else |
 | `tests/test_exceptions.py` | Ignore rules by id / full email / name, domain-less usernames never match or persist as emails, and the email-only-ignore warning |
 | `tests/test_client.py` | Permission detection (`Read` vs `Admin`), 401/403 fallback, response-shape parsing |
+| `tests/test_d4h_link_field.py` | D4H custom field resolution (ID & scoped title), permission matrix, D4H-over-JSON precedence, duplicate claims, `--sync-links` + `--dry-run` + JSON pruning, and `--guided` write / read-only refusal paths |

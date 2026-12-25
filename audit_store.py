@@ -13,6 +13,7 @@ live in audit_exceptions.py and are merged with JSON "ignore" entries at runtime
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -82,6 +83,14 @@ def load_member_links(
     doc = load_exceptions_document(exceptions_path)
     links.update(_parse_links_mapping(doc.get("links", {})))
     return links
+
+
+def load_exceptions_links(
+    exceptions_path: Path = DEFAULT_EXCEPTIONS_PATH,
+) -> dict[str, str]:
+    """Load d4h_id -> caltopo_id links solely from audit_exceptions.json."""
+    doc = load_exceptions_document(exceptions_path)
+    return _parse_links_mapping(doc.get("links", {}))
 
 
 def _parse_links_mapping(raw: Any) -> dict[str, str]:
@@ -164,6 +173,35 @@ def append_tracked_link(
         entry["note"] = note
     links[str(d4h_id)] = entry
     save_exceptions_document(doc, exceptions_path)
+
+
+def remove_tracked_links(
+    d4h_ids: Iterable[str],
+    *,
+    exceptions_path: Path = DEFAULT_EXCEPTIONS_PATH,
+) -> list[str]:
+    """
+    Remove migrated D4H member IDs from ``links`` in ``audit_exceptions.json``.
+
+    Preserves ``ignore`` untouched and never creates a missing file.
+    Returns the sorted list of removed D4H IDs.
+    """
+    if not exceptions_path.is_file():
+        return []
+    doc = load_exceptions_document(exceptions_path)
+    links = doc.get("links")
+    if not isinstance(links, dict) or not links:
+        return []
+
+    removed: list[str] = []
+    for d4h_id in sorted({str(x) for x in d4h_ids}):
+        if d4h_id in links:
+            del links[d4h_id]
+            removed.append(d4h_id)
+
+    if removed:
+        save_exceptions_document(doc, exceptions_path)
+    return removed
 
 
 def find_unenforceable_email_ignores(
